@@ -87,6 +87,11 @@ def build_epub(title, author, chapters, lang='es'):
     book.set_title(title)
     book.set_language(lang)
     book.add_author(author)
+    # Metadatos de rendition: habilita animaciones de paso de página en Kindle
+    book.add_metadata(None, 'meta', 'reflowable', {'property': 'rendition:layout'})
+    book.add_metadata(None, 'meta', 'paginated', {'property': 'rendition:flow'})
+    book.add_metadata(None, 'meta', 'auto', {'property': 'rendition:spread'})
+    book.add_metadata(None, 'meta', 'auto', {'property': 'rendition:orientation'})
 
     epub_chapters = []
     for i, ch in enumerate(chapters):
