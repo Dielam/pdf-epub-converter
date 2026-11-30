@@ -70,8 +70,17 @@ def text_to_html(chapter):
         para = para.strip()
         if not para:
             continue
+        # Sub-encabezados: líneas cortas en mayúsculas (secciones dentro del capítulo)
         if para.isupper() and len(para) < 40:
             html += f'<h2>{para}</h2>\n'
+        # Nombre de POV: línea sola, corta, solo letras/espacios, sin puntuación
+        elif (len(para) <= 20 and re.match(r'^[A-Za-záéíóúüñÁÉÍÓÚÜÑ\s]+$', para)
+              and '\n' not in para and len(para.split()) <= 3):
+            html += f'<p><em><strong>{para}</strong></em></p>\n'
+        # Entradas de diario
+        elif para.strip().startswith(('Querido diario', 'Querido Diario')):
+            safe = para.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('\n', '<br/>')
+            html += f'<p><em>{safe}</em></p>\n'
         else:
             safe = (para.replace('&', '&amp;')
                        .replace('<', '&lt;')
@@ -97,6 +106,7 @@ def build_epub(title, author, chapters, lang='es'):
     for i, ch in enumerate(chapters):
         item = epub.EpubHtml(title=ch['title'],
                               file_name=f'chap_{i+1:03d}.xhtml', lang=lang)
+        item.lang = lang
         item.content = text_to_html(ch)
         book.add_item(item)
         epub_chapters.append(item)
