@@ -12,11 +12,27 @@ import shutil
 MAX_MOBI_EXTRACTED = 50 * 1024 * 1024  # 50 MB
 
 
-# ── Traducción (Argos Translate — local, sin API key) ─────────────────────────
+# ── Traducción ────────────────────────────────────────────────────────────────
+
+def _has_deepl_key():
+    return bool(st.secrets.get("DEEPL_API_KEY", ""))
+
 
 @st.cache_resource(show_spinner=False)
-def _load_argos():
-    """Descarga e instala el modelo EN→ES de Argos. Se ejecuta solo una vez."""
+def _get_deepl():
+    key = st.secrets.get("DEEPL_API_KEY", "")
+    if not key:
+        return None
+    try:
+        import deepl
+        return deepl.Translator(key)
+    except Exception:
+        return None
+
+
+@st.cache_resource(show_spinner=False)
+def _get_argos():
+    """Fallback: Argos Translate EN→ES local."""
     try:
         from argostranslate import package, translate
         package.update_package_index()
@@ -29,35 +45,107 @@ def _load_argos():
         to_lang = next((l for l in installed if l.code == "es"), None)
         if from_lang and to_lang:
             return from_lang.get_translation(to_lang)
-    except Exception as e:
-        return None
+    except Exception:
+        pass
     return None
 
 
-def translate_text(text):
-    if not text or len(text.strip()) < 3:
+def _argos_translate(text):
+    argos = _get_argos()
+    if not argos:
         return text
     try:
-        t = _load_argos()
-        if t:
-            return t.translate(text) or text
+        t = argos.translate(text)
+        # Argos a veces introduce \n dentro de párrafos — los limpiamos
+        return re.sub(r'\n+', ' ', t).strip()
     except Exception:
-        pass
-    return text
+        return text
 
 
-def translate_chapter(text, status_fn=None, label="Traduciendo…"):
-    """Traduce capítulo párrafo a párrafo."""
-    paragraphs = re.split(r'\n{2,}', text)
+def translate_paragraph(text):
+    """Traduce un párrafo. DeepL si está configurado, si no Argos."""
+    if not text or len(text.strip()) < 3:
+        return text
+    deepl_client = _get_deepl()
+    if deepl_client:
+        try:
+            return deepl_client.translate_text(text, target_lang="ES").text
+        except Exception:
+            pass
+    return _argos_translate(text)
+
+
+def translate_chapter_text(content, status_fn=None, label="Traduciendo…"):
+    """Traduce el contenido de un capítulo completo."""
+    deepl_client = _get_deepl()
+    if deepl_client:
+        try:
+            if status_fn:
+                status_fn(label)
+            # DeepL acepta texto largo y preserva saltos de párrafo (\n\n)
+            result = deepl_client.translate_text(content, target_lang="ES")
+            return result.text
+        except Exception:
+            pass
+
+    # Fallback: Argos párrafo a párrafo
+    paragraphs = re.split(r'\n{2,}', content)
     translated = []
     for i, para in enumerate(paragraphs):
         para = para.strip()
         if not para:
             continue
-        if status_fn:
+        if status_fn and i % 5 == 0:
             status_fn(f"{label} — párrafo {i+1}/{len(paragraphs)}")
-        translated.append(translate_text(para) if len(para) > 3 else para)
+        translated.append(_argos_translate(para) if len(para) > 3 else para)
     return '\n\n'.join(translated)
+
+
+def translate_epub_items(items, status_fn=None):
+    """Traduce ítems HTML de un EPUB."""
+    deepl_client = _get_deepl()
+    for i, item in enumerate(items):
+        if status_fn:
+            status_fn(f"Traduciendo sección {i+1}/{len(items)}…")
+        soup = BeautifulSoup(item.get_content(), 'html.parser')
+        tags = [t for t in soup.find_all(['p', 'h1', 'h2', 'h3'])
+                if len(t.get_text().strip()) >= 5]
+        if not tags:
+            continue
+        texts = [t.get_text().strip() for t in tags]
+        if deepl_client:
+            try:
+                results = deepl_client.translate_text(texts, target_lang="ES")
+                for tag, r in zip(tags, results):
+                    tag.string = r.text
+                item.content = str(soup).encode('utf-8')
+                continue
+            except Exception:
+                pass
+        # Fallback Argos
+        for tag in tags:
+            tag.string = _argos_translate(tag.get_text().strip())
+        item.content = str(soup).encode('utf-8')
+
+
+def show_deepl_notice():
+    """Muestra instrucciones de configuración de DeepL si no está activo."""
+    if not _has_deepl_key():
+        with st.expander("⚠️ Traducción básica activa. Click para mejorar la calidad."):
+            st.markdown("""
+**DeepL Free** ofrece traducción de calidad profesional — gratis, 500.000 caracteres/mes.
+
+**Setup (5 min):**
+1. Regístrate en [deepl.com/pro#developer](https://www.deepl.com/pro#developer)
+2. Ve a **Cuenta → API Access** → copia tu clave API (termina en `:fx`)
+3. En Streamlit Cloud: **Settings del app → Secrets** → añade:
+```toml
+DEEPL_API_KEY = "tu-clave-aqui:fx"
+```
+4. Guarda — el app se redespliega en ~1 min y la traducción mejora notablemente.
+""")
+    else:
+        st.caption("✅ DeepL configurado — traducción de alta calidad")
 
 
 # ── Extracción de texto ───────────────────────────────────────────────────────
@@ -67,13 +155,11 @@ def extract_pdf_text(pdf_path):
     doc = fitz.open(pdf_path)
     pages_text = []
     for page in doc:
-        blocks = page.get_text("blocks")  # (x0,y0,x1,y1,text,block_no,block_type)
-        # Ordenar por posición (top→bottom, left→right) y tomar solo bloques de texto
+        blocks = page.get_text("blocks")
         blocks_sorted = sorted(
             (b for b in blocks if b[6] == 0 and b[4].strip()),
             key=lambda b: (round(b[1] / 10), b[0])
         )
-        # Dentro de cada bloque unir las líneas en un párrafo
         paragraphs = [b[4].replace('\n', ' ').strip() for b in blocks_sorted]
         pages_text.append('\n\n'.join(paragraphs))
     doc.close()
@@ -249,13 +335,11 @@ with tab1:
         use_cover = st.checkbox("Usar portada del PDF", value=True)
 
     if do_translate:
-        st.caption("ℹ️ La primera traducción descarga el modelo (~100 MB). Las siguientes son inmediatas.")
-        st.caption("⚠️ La traducción no abandona tu dispositivo — el modelo corre en el servidor.")
+        show_deepl_notice()
 
     if st.button("🔄 Convertir a EPUB", type="primary", disabled=(pdf_file is None)):
         prog = st.progress(0)
         msg = st.empty()
-        result_slot = st.empty()
         try:
             msg.text("Extrayendo texto y portada…")
             prog.progress(5)
@@ -270,7 +354,7 @@ with tab1:
             pages_text = extract_pdf_text(tmp)
             os.remove(tmp)
 
-            msg.text("Eliminando cabeceras y pies de página repetidos…")
+            msg.text("Eliminando cabeceras/pies de página repetidos…")
             prog.progress(25)
             repeated = detect_repeated_headers(pages_text)
             cleaned = []
@@ -286,10 +370,10 @@ with tab1:
             if do_translate:
                 for i, ch in enumerate(chapters):
                     prog.progress(35 + int(55 * i / max(len(chapters), 1)))
-                    ch['content'] = translate_chapter(
+                    ch['content'] = translate_chapter_text(
                         ch['content'],
                         status_fn=lambda s: msg.text(s),
-                        label=f"Cap. {i+1}/{len(chapters)}"
+                        label=f"Traduciendo cap. {i+1}/{len(chapters)}"
                     )
 
             msg.text("Generando EPUB…")
@@ -310,6 +394,7 @@ with tab1:
 
         except Exception as e:
             msg.empty()
+            prog.empty()
             st.error(f"Error: {e}")
 
 
@@ -319,6 +404,8 @@ with tab2:
     mobi_title = st.text_input("Título", placeholder="(opcional)", key="mobi_title")
     mobi_author = st.text_input("Autor", placeholder="(opcional)", key="mobi_author")
     mobi_translate = st.checkbox("Traducir al español (libro en inglés)", key="mobi_trans")
+    if mobi_translate:
+        show_deepl_notice()
     st.info("⚠️ Los archivos con protección DRM de Amazon no se pueden convertir.")
 
     if st.button("🔄 Convertir MOBI a EPUB", type="primary", disabled=(mobi_file is None)):
@@ -338,10 +425,10 @@ with tab2:
             if mobi_translate:
                 for i, ch in enumerate(chapters):
                     prog3.progress(40 + int(50 * i / max(len(chapters), 1)))
-                    ch['content'] = translate_chapter(
+                    ch['content'] = translate_chapter_text(
                         ch['content'],
                         status_fn=lambda s: msg3.text(s),
-                        label=f"Cap. {i+1}/{len(chapters)}"
+                        label=f"Traduciendo cap. {i+1}/{len(chapters)}"
                     )
 
             msg3.text("Generando EPUB…")
@@ -362,19 +449,21 @@ with tab2:
 
         except Exception as e:
             msg3.empty()
+            prog3.empty()
             st.error(f"Error: {e}")
 
 
 # ── Tab 3: EPUB → Español ────────────────────────────────────────────────────
 with tab3:
     epub_file = st.file_uploader("Sube tu EPUB (en inglés)", type=["epub"])
-    st.caption("ℹ️ La traducción corre en el servidor, el archivo no sale al exterior.")
+    show_deepl_notice()
 
     if st.button("🌐 Traducir al español", type="primary", disabled=(epub_file is None)):
         prog2 = st.progress(0)
         msg2 = st.empty()
         try:
             msg2.text("Leyendo EPUB…")
+            prog2.progress(5)
             tmp = f'/tmp/{uuid.uuid4()}.epub'
             with open(tmp, 'wb') as f:
                 f.write(epub_file.getbuffer())
@@ -383,20 +472,7 @@ with tab3:
             os.remove(tmp)
             items = list(book.get_items_of_type(ebooklib.ITEM_DOCUMENT))
 
-            for i, item in enumerate(items):
-                pct = int(10 + 80 * i / max(len(items), 1))
-                prog2.progress(pct)
-                msg2.text(f"Traduciendo sección {i+1}/{len(items)}…")
-
-                soup = BeautifulSoup(item.get_content(), 'html.parser')
-                for tag in soup.find_all(['p', 'h1', 'h2', 'h3']):
-                    original = tag.get_text().strip()
-                    if len(original) < 5:
-                        continue
-                    translated = translate_text(original[:3000])
-                    if translated and translated != original:
-                        tag.string = translated
-                item.content = str(soup).encode('utf-8')
+            translate_epub_items(items, status_fn=lambda s: msg2.text(s))
 
             msg2.text("Guardando EPUB traducido…")
             prog2.progress(95)
@@ -415,6 +491,7 @@ with tab3:
 
         except Exception as e:
             msg2.empty()
+            prog2.empty()
             st.error(f"Error: {e}")
 
 st.divider()
