@@ -4,11 +4,14 @@ import ebooklib
 from ebooklib import epub
 from bs4 import BeautifulSoup
 import requests
+import html as html_lib
 import re
 import uuid
 import time
 import os
 import shutil
+
+MAX_MOBI_EXTRACTED = 50 * 1024 * 1024  # 50 MB
 
 
 # ── Traducción ────────────────────────────────────────────────────────────────
@@ -121,23 +124,24 @@ def split_into_chapters(full_text):
 
 def text_to_html(chapter):
     paragraphs = re.split(r'\n{2,}', chapter['content'])
-    html = f'<h1>{chapter["title"]}</h1>\n'
+    # Escape the chapter title itself
+    h1 = html_lib.escape(chapter["title"])
+    result = f'<h1>{h1}</h1>\n'
     for para in paragraphs:
         para = para.strip()
         if not para:
             continue
+        safe = html_lib.escape(para).replace('\n', '<br/>')
         if para.isupper() and len(para) < 40:
-            html += f'<h2>{para}</h2>\n'
+            result += f'<h2>{safe}</h2>\n'
         elif (len(para) <= 20 and re.match(r'^[A-Za-záéíóúüñÁÉÍÓÚÜÑ\s]+$', para)
               and '\n' not in para and len(para.split()) <= 3):
-            html += f'<p><em><strong>{para}</strong></em></p>\n'
+            result += f'<p><em><strong>{safe}</strong></em></p>\n'
         elif para.strip().startswith(('Querido diario', 'Querido Diario', 'Dear Diary')):
-            safe = para.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('\n', '<br/>')
-            html += f'<p><em>{safe}</em></p>\n'
+            result += f'<p><em>{safe}</em></p>\n'
         else:
-            safe = para.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('\n', '<br/>')
-            html += f'<p>{safe}</p>\n'
-    return html
+            result += f'<p>{safe}</p>\n'
+    return result
 
 
 # ── EPUB builder ──────────────────────────────────────────────────────────────
@@ -188,7 +192,9 @@ def extract_cover_from_pdf(pdf_path):
     try:
         doc = fitz.open(pdf_path)
         page = doc[0]
-        pix = page.get_pixmap(matrix=fitz.Matrix(2, 2), colorspace=fitz.csRGB)
+        # Limitar zoom para mantener la imagen por debajo de ~1600px en el lado mayor
+        zoom = min(2.0, 1600 / max(page.rect.width, page.rect.height, 1))
+        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csRGB)
         img = pix.tobytes("jpeg", jpg_quality=85)
         doc.close()
         return img
@@ -205,6 +211,9 @@ def extract_text_from_mobi(mobi_bytes):
         f.write(mobi_bytes)
     try:
         tempdir, outfile = mobi_lib.extract(tmp)
+        size = os.path.getsize(outfile)
+        if size > MAX_MOBI_EXTRACTED:
+            raise ValueError(f"Archivo extraído demasiado grande ({size/1024/1024:.1f} MB, máximo 50 MB)")
         with open(outfile, 'r', encoding='utf-8', errors='ignore') as f:
             html_content = f.read()
         soup = BeautifulSoup(html_content, 'html.parser')
@@ -260,6 +269,8 @@ with tab1:
             do_translate = st.checkbox("Traducir al español (libro en inglés)", key=f"trans_{fk}")
         with col2:
             use_cover = st.checkbox("Usar portada del PDF", value=True, key=f"cover_{fk}")
+        if do_translate:
+            st.caption("ℹ️ Al traducir, el texto del libro se envía a servidores públicos de LibreTranslate para su procesamiento.")
 
         if st.button("🔄 Convertir a EPUB", type="primary", disabled=(pdf_file is None)):
             prog = st.progress(0)
@@ -333,6 +344,8 @@ with tab2:
         mobi_title = st.text_input("Título", placeholder="(opcional)", key=f"mobi_title_{fk}")
         mobi_author = st.text_input("Autor", placeholder="(opcional)", key=f"mobi_author_{fk}")
         mobi_translate = st.checkbox("Traducir al español (libro en inglés)", key=f"mobi_trans_{fk}")
+        if mobi_translate:
+            st.caption("ℹ️ Al traducir, el texto del libro se envía a servidores públicos de LibreTranslate.")
 
         st.info("⚠️ Los archivos MOBI con protección DRM de Amazon no se pueden convertir.")
 
@@ -390,6 +403,7 @@ with tab3:
             st.rerun()
     else:
         epub_file = st.file_uploader("Sube tu EPUB (en inglés)", type=["epub"], key=f"epub_{fk}")
+        st.caption("ℹ️ El texto del libro se envía a servidores públicos de LibreTranslate para su traducción.")
 
         if st.button("🌐 Traducir al español", type="primary", disabled=(epub_file is None)):
             prog2 = st.progress(0)
@@ -416,8 +430,8 @@ with tab3:
                             continue
                         translated = translate_text(original[:2000])
                         if translated and translated != original:
-                            tag.clear()
-                            tag.append(BeautifulSoup(translated, 'html.parser'))
+                            # Usar .string para insertar como texto plano (evita inyección HTML)
+                            tag.string = translated
                     item.content = str(soup).encode('utf-8')
 
                 msg2.text("Guardando EPUB traducido…")
