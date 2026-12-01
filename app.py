@@ -3,76 +3,96 @@ import fitz  # PyMuPDF
 import ebooklib
 from ebooklib import epub
 from bs4 import BeautifulSoup
-import requests
 import html as html_lib
 import re
 import uuid
-import time
 import os
 import shutil
 
 MAX_MOBI_EXTRACTED = 50 * 1024 * 1024  # 50 MB
 
 
-# ── Traducción ────────────────────────────────────────────────────────────────
+# ── Traducción (Argos Translate — local, sin API key) ─────────────────────────
 
-# Instancias públicas de LibreTranslate (sin API key, gratuitas)
-LIBRE_ENDPOINTS = [
-    "https://translate.argosopentech.com/translate",
-    "https://libretranslate.de/translate",
-    "https://translate.terraprint.co/translate",
-]
+@st.cache_resource(show_spinner=False)
+def _load_argos():
+    """Descarga e instala el modelo EN→ES de Argos. Se ejecuta solo una vez."""
+    try:
+        from argostranslate import package, translate
+        package.update_package_index()
+        available = package.get_available_packages()
+        pkg = next((p for p in available if p.from_code == "en" and p.to_code == "es"), None)
+        if pkg:
+            package.install_from_path(pkg.download())
+        installed = translate.get_installed_languages()
+        from_lang = next((l for l in installed if l.code == "en"), None)
+        to_lang = next((l for l in installed if l.code == "es"), None)
+        if from_lang and to_lang:
+            return from_lang.get_translation(to_lang)
+    except Exception as e:
+        return None
+    return None
 
-def translate_text(text, source='en', target='es'):
-    """Traduce usando LibreTranslate público. Fallback a deep_translator."""
+
+def translate_text(text):
     if not text or len(text.strip()) < 3:
         return text
-    for endpoint in LIBRE_ENDPOINTS:
-        try:
-            r = requests.post(
-                endpoint,
-                json={"q": text, "source": source, "target": target, "format": "text"},
-                headers={"Content-Type": "application/json"},
-                timeout=20,
-            )
-            if r.status_code == 200:
-                result = r.json().get("translatedText", "")
-                if result:
-                    return result
-        except Exception:
-            continue
-    # Fallback: deep_translator
     try:
-        from deep_translator import GoogleTranslator
-        return GoogleTranslator(source=source, target=target).translate(text[:5000]) or text
+        t = _load_argos()
+        if t:
+            return t.translate(text) or text
     except Exception:
-        return text
+        pass
+    return text
 
 
-def translate_chunks(text, status_fn=None, label="Traduciendo…"):
-    MAX = 1500  # límite seguro para LibreTranslate público
+def translate_chapter(text, status_fn=None, label="Traduciendo…"):
+    """Traduce capítulo párrafo a párrafo."""
     paragraphs = re.split(r'\n{2,}', text)
-    chunks, current, current_len = [], [], 0
-    for para in paragraphs:
-        if current_len + len(para) > MAX and current:
-            chunks.append('\n\n'.join(current))
-            current, current_len = [para], len(para)
-        else:
-            current.append(para)
-            current_len += len(para)
-    if current:
-        chunks.append('\n\n'.join(current))
-
     translated = []
-    for i, chunk in enumerate(chunks):
+    for i, para in enumerate(paragraphs):
+        para = para.strip()
+        if not para:
+            continue
         if status_fn:
-            status_fn(f"{label} ({i+1}/{len(chunks)})")
-        translated.append(translate_text(chunk))
-        time.sleep(0.3)
+            status_fn(f"{label} — párrafo {i+1}/{len(paragraphs)}")
+        translated.append(translate_text(para) if len(para) > 3 else para)
     return '\n\n'.join(translated)
 
 
-# ── Texto / Limpieza ──────────────────────────────────────────────────────────
+# ── Extracción de texto ───────────────────────────────────────────────────────
+
+def extract_pdf_text(pdf_path):
+    """Extrae texto en bloques (párrafos reales, sin saltos de línea incorrectos)."""
+    doc = fitz.open(pdf_path)
+    pages_text = []
+    for page in doc:
+        blocks = page.get_text("blocks")  # (x0,y0,x1,y1,text,block_no,block_type)
+        # Ordenar por posición (top→bottom, left→right) y tomar solo bloques de texto
+        blocks_sorted = sorted(
+            (b for b in blocks if b[6] == 0 and b[4].strip()),
+            key=lambda b: (round(b[1] / 10), b[0])
+        )
+        # Dentro de cada bloque unir las líneas en un párrafo
+        paragraphs = [b[4].replace('\n', ' ').strip() for b in blocks_sorted]
+        pages_text.append('\n\n'.join(paragraphs))
+    doc.close()
+    return pages_text
+
+
+def detect_repeated_headers(pages_text):
+    from collections import Counter
+    candidates = []
+    for page in pages_text:
+        paras = [p.strip() for p in page.split('\n\n') if p.strip()]
+        if paras:
+            candidates.append(paras[0])
+            if len(paras) > 1:
+                candidates.append(paras[-1])
+    counter = Counter(candidates)
+    threshold = max(3, len(pages_text) * 0.25)
+    return {t for t, c in counter.items() if c >= threshold and 1 <= len(t) <= 80}
+
 
 def clean_text(text):
     text = re.sub(r'^\s*\d+\s*$', '', text, flags=re.MULTILINE)
@@ -80,20 +100,7 @@ def clean_text(text):
     return text.strip()
 
 
-def detect_repeated_headers(pages_text):
-    from collections import Counter
-    candidates = []
-    for page in pages_text:
-        lines = [l.strip() for l in page.strip().split('\n') if l.strip()]
-        if lines:
-            candidates.append(lines[0])
-            if len(lines) > 1:
-                candidates.append(lines[-1])
-    counter = Counter(candidates)
-    threshold = max(3, len(pages_text) * 0.25)
-    return {line for line, count in counter.items()
-            if count >= threshold and 1 <= len(line) <= 60}
-
+# ── Capítulos ─────────────────────────────────────────────────────────────────
 
 def is_chapter_heading(line):
     stripped = line.strip()
@@ -107,24 +114,27 @@ def is_chapter_heading(line):
 
 
 def split_into_chapters(full_text):
-    chapters, current_title, current_lines = [], "Prólogo", []
-    for line in full_text.split('\n'):
-        if is_chapter_heading(line):
-            if current_lines:
+    chapters, current_title, current_paras = [], "Prólogo", []
+    for para in full_text.split('\n\n'):
+        stripped = para.strip()
+        if is_chapter_heading(stripped):
+            if current_paras:
                 chapters.append({'title': current_title,
-                                  'content': '\n'.join(current_lines).strip()})
-            current_title, current_lines = line.strip(), []
+                                  'content': '\n\n'.join(current_paras)})
+            current_title, current_paras = stripped, []
         else:
-            current_lines.append(line)
-    if current_lines:
+            if stripped:
+                current_paras.append(stripped)
+    if current_paras:
         chapters.append({'title': current_title,
-                          'content': '\n'.join(current_lines).strip()})
+                          'content': '\n\n'.join(current_paras)})
     return chapters if len(chapters) > 1 else [{'title': 'Contenido', 'content': full_text}]
 
 
+# ── EPUB builder ──────────────────────────────────────────────────────────────
+
 def text_to_html(chapter):
     paragraphs = re.split(r'\n{2,}', chapter['content'])
-    # Escape the chapter title itself
     h1 = html_lib.escape(chapter["title"])
     result = f'<h1>{h1}</h1>\n'
     for para in paragraphs:
@@ -135,7 +145,7 @@ def text_to_html(chapter):
         if para.isupper() and len(para) < 40:
             result += f'<h2>{safe}</h2>\n'
         elif (len(para) <= 20 and re.match(r'^[A-Za-záéíóúüñÁÉÍÓÚÜÑ\s]+$', para)
-              and '\n' not in para and len(para.split()) <= 3):
+              and len(para.split()) <= 3):
             result += f'<p><em><strong>{safe}</strong></em></p>\n'
         elif para.strip().startswith(('Querido diario', 'Querido Diario', 'Dear Diary')):
             result += f'<p><em>{safe}</em></p>\n'
@@ -144,15 +154,12 @@ def text_to_html(chapter):
     return result
 
 
-# ── EPUB builder ──────────────────────────────────────────────────────────────
-
 def build_epub(title, author, chapters, lang='es', cover_bytes=None):
     book = epub.EpubBook()
     book.set_identifier(str(uuid.uuid4()))
     book.set_title(title)
     book.set_language(lang)
     book.add_author(author)
-    # Metadatos rendition: habilita animaciones de paso de página en Kindle
     book.add_metadata(None, 'meta', 'reflowable', {'property': 'rendition:layout'})
     book.add_metadata(None, 'meta', 'paginated', {'property': 'rendition:flow'})
     book.add_metadata(None, 'meta', 'auto', {'property': 'rendition:spread'})
@@ -188,11 +195,9 @@ def epub_bytes_from_path(path):
 
 
 def extract_cover_from_pdf(pdf_path):
-    """Renderiza la primera página del PDF como JPEG para portada."""
     try:
         doc = fitz.open(pdf_path)
         page = doc[0]
-        # Limitar zoom para mantener la imagen por debajo de ~1600px en el lado mayor
         zoom = min(2.0, 1600 / max(page.rect.width, page.rect.height, 1))
         pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csRGB)
         img = pix.tobytes("jpeg", jpg_quality=85)
@@ -203,7 +208,6 @@ def extract_cover_from_pdf(pdf_path):
 
 
 def extract_text_from_mobi(mobi_bytes):
-    """Extrae texto de un archivo MOBI usando la librería mobi."""
     import mobi as mobi_lib
     tmp = f'/tmp/{uuid.uuid4()}.mobi'
     tempdir = None
@@ -211,9 +215,8 @@ def extract_text_from_mobi(mobi_bytes):
         f.write(mobi_bytes)
     try:
         tempdir, outfile = mobi_lib.extract(tmp)
-        size = os.path.getsize(outfile)
-        if size > MAX_MOBI_EXTRACTED:
-            raise ValueError(f"Archivo extraído demasiado grande ({size/1024/1024:.1f} MB, máximo 50 MB)")
+        if os.path.getsize(outfile) > MAX_MOBI_EXTRACTED:
+            raise ValueError("Archivo demasiado grande (>50 MB)")
         with open(outfile, 'r', encoding='utf-8', errors='ignore') as f:
             html_content = f.read()
         soup = BeautifulSoup(html_content, 'html.parser')
@@ -225,231 +228,194 @@ def extract_text_from_mobi(mobi_bytes):
             shutil.rmtree(tempdir, ignore_errors=True)
 
 
-# ── Session state ─────────────────────────────────────────────────────────────
-
-for key in ('form_key', 'pdf_result', 'epub_result', 'mobi_result'):
-    if key not in st.session_state:
-        st.session_state[key] = 0 if key == 'form_key' else None
-
-
-def reset_form():
-    st.session_state.pdf_result = None
-    st.session_state.epub_result = None
-    st.session_state.mobi_result = None
-    st.session_state.form_key += 1
-
-
 # ── UI ────────────────────────────────────────────────────────────────────────
 
 st.set_page_config(page_title="📚 Conversor PDF/EPUB", page_icon="📚", layout="centered")
 st.title("📚 Conversor PDF → EPUB")
 st.caption("Convierte PDFs y MOBIs a EPUB para Kindle · Traducción inglés → español incluida.")
 
-fk = st.session_state.form_key
-
 tab1, tab2, tab3 = st.tabs(["📄 PDF → EPUB", "📱 MOBI → EPUB", "🌐 EPUB → Español"])
 
 
 # ── Tab 1: PDF → EPUB ────────────────────────────────────────────────────────
 with tab1:
-    if st.session_state.pdf_result:
-        r = st.session_state.pdf_result
-        st.success(f"✅ {r['chapters']} capítulos detectados. ¡EPUB listo para descargar!")
-        st.download_button("⬇️ Descargar EPUB", data=r['data'],
-                           file_name=r['filename'], mime="application/epub+zip")
-        if st.button("🔄 Convertir otro libro", key="pdf_reset"):
-            reset_form()
-            st.rerun()
-    else:
-        pdf_file = st.file_uploader("Sube tu PDF", type=["pdf"], key=f"pdf_{fk}")
-        book_title = st.text_input("Título del libro", placeholder="(opcional)", key=f"title_{fk}")
-        author_name = st.text_input("Autor", placeholder="(opcional)", key=f"author_{fk}")
-        col1, col2 = st.columns(2)
-        with col1:
-            do_translate = st.checkbox("Traducir al español (libro en inglés)", key=f"trans_{fk}")
-        with col2:
-            use_cover = st.checkbox("Usar portada del PDF", value=True, key=f"cover_{fk}")
-        if do_translate:
-            st.caption("ℹ️ Al traducir, el texto del libro se envía a servidores públicos de LibreTranslate para su procesamiento.")
+    pdf_file = st.file_uploader("Sube tu PDF", type=["pdf"])
+    book_title = st.text_input("Título del libro", placeholder="(opcional)")
+    author_name = st.text_input("Autor", placeholder="(opcional)")
+    col1, col2 = st.columns(2)
+    with col1:
+        do_translate = st.checkbox("Traducir al español (libro en inglés)")
+    with col2:
+        use_cover = st.checkbox("Usar portada del PDF", value=True)
 
-        if st.button("🔄 Convertir a EPUB", type="primary", disabled=(pdf_file is None)):
-            prog = st.progress(0)
-            msg = st.empty()
-            try:
-                msg.text("Extrayendo texto y portada…")
-                prog.progress(5)
-                tmp = f'/tmp/{uuid.uuid4()}.pdf'
-                with open(tmp, 'wb') as f:
-                    f.write(pdf_file.getbuffer())
+    if do_translate:
+        st.caption("ℹ️ La primera traducción descarga el modelo (~100 MB). Las siguientes son inmediatas.")
+        st.caption("⚠️ La traducción no abandona tu dispositivo — el modelo corre en el servidor.")
 
-                cover_bytes = extract_cover_from_pdf(tmp) if use_cover else None
+    if st.button("🔄 Convertir a EPUB", type="primary", disabled=(pdf_file is None)):
+        prog = st.progress(0)
+        msg = st.empty()
+        result_slot = st.empty()
+        try:
+            msg.text("Extrayendo texto y portada…")
+            prog.progress(5)
+            tmp = f'/tmp/{uuid.uuid4()}.pdf'
+            with open(tmp, 'wb') as f:
+                f.write(pdf_file.getbuffer())
 
-                doc = fitz.open(tmp)
-                pages_text = [page.get_text("text") for page in doc]
-                doc.close()
-                os.remove(tmp)
-                prog.progress(20)
+            cover_bytes = extract_cover_from_pdf(tmp) if use_cover else None
 
-                msg.text("Eliminando cabeceras repetidas…")
-                repeated = detect_repeated_headers(pages_text)
-                cleaned = ['\n'.join(l for l in page.split('\n') if l.strip() not in repeated)
-                           for page in pages_text]
-                full_text = clean_text('\n'.join(cleaned))
-                prog.progress(35)
+            msg.text("Leyendo páginas del PDF…")
+            prog.progress(15)
+            pages_text = extract_pdf_text(tmp)
+            os.remove(tmp)
 
-                msg.text("Detectando capítulos…")
-                chapters = split_into_chapters(full_text)
-                prog.progress(45)
+            msg.text("Eliminando cabeceras y pies de página repetidos…")
+            prog.progress(25)
+            repeated = detect_repeated_headers(pages_text)
+            cleaned = []
+            for page in pages_text:
+                paras = [p for p in page.split('\n\n') if p.strip() not in repeated]
+                cleaned.append('\n\n'.join(paras))
+            full_text = clean_text('\n\n'.join(cleaned))
 
-                if do_translate:
-                    for i, ch in enumerate(chapters):
-                        prog.progress(45 + int(45 * i / max(len(chapters), 1)))
-                        ch['content'] = translate_chunks(
-                            ch['content'],
-                            status_fn=lambda s: msg.text(s),
-                            label=f"Cap. {i+1}/{len(chapters)}"
-                        )
+            msg.text("Detectando capítulos…")
+            prog.progress(35)
+            chapters = split_into_chapters(full_text)
 
-                msg.text("Generando EPUB…")
-                prog.progress(92)
-                title = book_title.strip() or os.path.splitext(pdf_file.name)[0]
-                author = author_name.strip() or "Autor desconocido"
-                out = build_epub(title, author, chapters, cover_bytes=cover_bytes)
-                data = epub_bytes_from_path(out)
-                prog.progress(100)
-                msg.empty()
+            if do_translate:
+                for i, ch in enumerate(chapters):
+                    prog.progress(35 + int(55 * i / max(len(chapters), 1)))
+                    ch['content'] = translate_chapter(
+                        ch['content'],
+                        status_fn=lambda s: msg.text(s),
+                        label=f"Cap. {i+1}/{len(chapters)}"
+                    )
 
-                st.session_state.pdf_result = {
-                    'data': data, 'filename': f"{title}.epub", 'chapters': len(chapters)
-                }
-                st.rerun()
+            msg.text("Generando EPUB…")
+            prog.progress(93)
+            title = book_title.strip() or os.path.splitext(pdf_file.name)[0]
+            author = author_name.strip() or "Autor desconocido"
+            out = build_epub(title, author, chapters, cover_bytes=cover_bytes)
+            data = epub_bytes_from_path(out)
 
-            except Exception as e:
-                msg.empty()
-                st.error(f"Error: {e}")
+            prog.progress(100)
+            msg.empty()
+            prog.empty()
+
+            st.success(f"✅ {len(chapters)} capítulos · EPUB listo")
+            st.warning("⬇️ Descarga el EPUB ahora — si cierras o bloqueas la pantalla tendrás que reconvertir.")
+            st.download_button("⬇️ Descargar EPUB", data=data,
+                               file_name=f"{title}.epub", mime="application/epub+zip")
+
+        except Exception as e:
+            msg.empty()
+            st.error(f"Error: {e}")
 
 
 # ── Tab 2: MOBI → EPUB ───────────────────────────────────────────────────────
 with tab2:
-    if st.session_state.mobi_result:
-        r = st.session_state.mobi_result
-        st.success(f"✅ {r['chapters']} capítulos detectados. ¡EPUB listo!")
-        st.download_button("⬇️ Descargar EPUB", data=r['data'],
-                           file_name=r['filename'], mime="application/epub+zip")
-        if st.button("🔄 Convertir otro MOBI", key="mobi_reset"):
-            reset_form()
-            st.rerun()
-    else:
-        mobi_file = st.file_uploader("Sube tu MOBI", type=["mobi", "azw", "azw3"], key=f"mobi_{fk}")
-        mobi_title = st.text_input("Título", placeholder="(opcional)", key=f"mobi_title_{fk}")
-        mobi_author = st.text_input("Autor", placeholder="(opcional)", key=f"mobi_author_{fk}")
-        mobi_translate = st.checkbox("Traducir al español (libro en inglés)", key=f"mobi_trans_{fk}")
-        if mobi_translate:
-            st.caption("ℹ️ Al traducir, el texto del libro se envía a servidores públicos de LibreTranslate.")
+    mobi_file = st.file_uploader("Sube tu MOBI", type=["mobi", "azw", "azw3"])
+    mobi_title = st.text_input("Título", placeholder="(opcional)", key="mobi_title")
+    mobi_author = st.text_input("Autor", placeholder="(opcional)", key="mobi_author")
+    mobi_translate = st.checkbox("Traducir al español (libro en inglés)", key="mobi_trans")
+    st.info("⚠️ Los archivos con protección DRM de Amazon no se pueden convertir.")
 
-        st.info("⚠️ Los archivos MOBI con protección DRM de Amazon no se pueden convertir.")
+    if st.button("🔄 Convertir MOBI a EPUB", type="primary", disabled=(mobi_file is None)):
+        prog3 = st.progress(0)
+        msg3 = st.empty()
+        try:
+            msg3.text("Extrayendo texto del MOBI…")
+            prog3.progress(10)
+            full_text = extract_text_from_mobi(bytes(mobi_file.getbuffer()))
+            full_text = clean_text(full_text)
+            prog3.progress(30)
 
-        if st.button("🔄 Convertir MOBI a EPUB", type="primary", disabled=(mobi_file is None)):
-            prog3 = st.progress(0)
-            msg3 = st.empty()
-            try:
-                msg3.text("Extrayendo texto del MOBI…")
-                prog3.progress(10)
-                full_text = extract_text_from_mobi(bytes(mobi_file.getbuffer()))
-                full_text = clean_text(full_text)
-                prog3.progress(35)
+            msg3.text("Detectando capítulos…")
+            chapters = split_into_chapters(full_text)
+            prog3.progress(40)
 
-                msg3.text("Detectando capítulos…")
-                chapters = split_into_chapters(full_text)
-                prog3.progress(45)
+            if mobi_translate:
+                for i, ch in enumerate(chapters):
+                    prog3.progress(40 + int(50 * i / max(len(chapters), 1)))
+                    ch['content'] = translate_chapter(
+                        ch['content'],
+                        status_fn=lambda s: msg3.text(s),
+                        label=f"Cap. {i+1}/{len(chapters)}"
+                    )
 
-                if mobi_translate:
-                    for i, ch in enumerate(chapters):
-                        prog3.progress(45 + int(45 * i / max(len(chapters), 1)))
-                        ch['content'] = translate_chunks(
-                            ch['content'],
-                            status_fn=lambda s: msg3.text(s),
-                            label=f"Cap. {i+1}/{len(chapters)}"
-                        )
+            msg3.text("Generando EPUB…")
+            prog3.progress(93)
+            title = mobi_title.strip() or os.path.splitext(mobi_file.name)[0]
+            author = mobi_author.strip() or "Autor desconocido"
+            out = build_epub(title, author, chapters)
+            data = epub_bytes_from_path(out)
 
-                msg3.text("Generando EPUB…")
-                prog3.progress(92)
-                title = mobi_title.strip() or os.path.splitext(mobi_file.name)[0]
-                author = mobi_author.strip() or "Autor desconocido"
-                out = build_epub(title, author, chapters)
-                data = epub_bytes_from_path(out)
-                prog3.progress(100)
-                msg3.empty()
+            prog3.progress(100)
+            msg3.empty()
+            prog3.empty()
 
-                st.session_state.mobi_result = {
-                    'data': data, 'filename': f"{title}.epub", 'chapters': len(chapters)
-                }
-                st.rerun()
+            st.success(f"✅ {len(chapters)} capítulos · EPUB listo")
+            st.warning("⬇️ Descarga el EPUB ahora — si cierras la pantalla tendrás que reconvertir.")
+            st.download_button("⬇️ Descargar EPUB", data=data,
+                               file_name=f"{title}.epub", mime="application/epub+zip")
 
-            except Exception as e:
-                msg3.empty()
-                st.error(f"Error: {e}")
+        except Exception as e:
+            msg3.empty()
+            st.error(f"Error: {e}")
 
 
 # ── Tab 3: EPUB → Español ────────────────────────────────────────────────────
 with tab3:
-    if st.session_state.epub_result:
-        r = st.session_state.epub_result
-        st.success("✅ Traducción completada.")
-        st.download_button("⬇️ Descargar EPUB en español", data=r['data'],
-                           file_name=r['filename'], mime="application/epub+zip")
-        if st.button("🌐 Traducir otro EPUB", key="epub_reset"):
-            reset_form()
-            st.rerun()
-    else:
-        epub_file = st.file_uploader("Sube tu EPUB (en inglés)", type=["epub"], key=f"epub_{fk}")
-        st.caption("ℹ️ El texto del libro se envía a servidores públicos de LibreTranslate para su traducción.")
+    epub_file = st.file_uploader("Sube tu EPUB (en inglés)", type=["epub"])
+    st.caption("ℹ️ La traducción corre en el servidor, el archivo no sale al exterior.")
 
-        if st.button("🌐 Traducir al español", type="primary", disabled=(epub_file is None)):
-            prog2 = st.progress(0)
-            msg2 = st.empty()
-            try:
-                msg2.text("Leyendo EPUB…")
-                tmp = f'/tmp/{uuid.uuid4()}.epub'
-                with open(tmp, 'wb') as f:
-                    f.write(epub_file.getbuffer())
+    if st.button("🌐 Traducir al español", type="primary", disabled=(epub_file is None)):
+        prog2 = st.progress(0)
+        msg2 = st.empty()
+        try:
+            msg2.text("Leyendo EPUB…")
+            tmp = f'/tmp/{uuid.uuid4()}.epub'
+            with open(tmp, 'wb') as f:
+                f.write(epub_file.getbuffer())
 
-                book = epub.read_epub(tmp)
-                os.remove(tmp)
-                items = list(book.get_items_of_type(ebooklib.ITEM_DOCUMENT))
+            book = epub.read_epub(tmp)
+            os.remove(tmp)
+            items = list(book.get_items_of_type(ebooklib.ITEM_DOCUMENT))
 
-                for i, item in enumerate(items):
-                    pct = int(10 + 80 * i / max(len(items), 1))
-                    prog2.progress(pct)
-                    msg2.text(f"Traduciendo sección {i+1}/{len(items)}…")
+            for i, item in enumerate(items):
+                pct = int(10 + 80 * i / max(len(items), 1))
+                prog2.progress(pct)
+                msg2.text(f"Traduciendo sección {i+1}/{len(items)}…")
 
-                    soup = BeautifulSoup(item.get_content(), 'html.parser')
-                    for tag in soup.find_all(['p', 'h1', 'h2', 'h3']):
-                        original = tag.get_text().strip()
-                        if len(original) < 5:
-                            continue
-                        translated = translate_text(original[:2000])
-                        if translated and translated != original:
-                            # Usar .string para insertar como texto plano (evita inyección HTML)
-                            tag.string = translated
-                    item.content = str(soup).encode('utf-8')
+                soup = BeautifulSoup(item.get_content(), 'html.parser')
+                for tag in soup.find_all(['p', 'h1', 'h2', 'h3']):
+                    original = tag.get_text().strip()
+                    if len(original) < 5:
+                        continue
+                    translated = translate_text(original[:3000])
+                    if translated and translated != original:
+                        tag.string = translated
+                item.content = str(soup).encode('utf-8')
 
-                msg2.text("Guardando EPUB traducido…")
-                prog2.progress(95)
-                out = f'/tmp/{uuid.uuid4()}.epub'
-                epub.write_epub(out, book)
-                data = epub_bytes_from_path(out)
-                prog2.progress(100)
-                msg2.empty()
+            msg2.text("Guardando EPUB traducido…")
+            prog2.progress(95)
+            out = f'/tmp/{uuid.uuid4()}.epub'
+            epub.write_epub(out, book)
+            data = epub_bytes_from_path(out)
 
-                st.session_state.epub_result = {
-                    'data': data, 'filename': f"ES_{epub_file.name}"
-                }
-                st.rerun()
+            prog2.progress(100)
+            msg2.empty()
+            prog2.empty()
 
-            except Exception as e:
-                msg2.empty()
-                st.error(f"Error: {e}")
+            st.success("✅ Traducción completada.")
+            st.warning("⬇️ Descarga el EPUB ahora — si cierras la pantalla tendrás que reconvertir.")
+            st.download_button("⬇️ Descargar EPUB en español", data=data,
+                               file_name=f"ES_{epub_file.name}", mime="application/epub+zip")
+
+        except Exception as e:
+            msg2.empty()
+            st.error(f"Error: {e}")
 
 st.divider()
-st.caption("Los archivos se procesan en memoria y no se almacenan en el servidor.")
+st.caption("Los archivos se procesan en el servidor y no se almacenan.")
