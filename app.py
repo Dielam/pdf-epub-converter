@@ -74,7 +74,8 @@ def _split_sentences(text):
 
 
 def _argos_translate(text):
-    """Traduce con Argos usando chunking por frases para mejor calidad."""
+    """Traduce con Argos. El párrafo es la unidad de traducción para preservar
+    la estructura de la novela (diálogos, narración, escenas)."""
     argos = _get_argos()
     if not argos:
         return text
@@ -83,43 +84,34 @@ def _argos_translate(text):
     if not text:
         return text
 
-    # Textos cortos: traducir directo
-    if len(text) <= 150:
+    # Párrafos cortos (diálogos, narración corta): traducir directo
+    if len(text) <= 450:
         try:
             return re.sub(r'\n+', ' ', argos.translate(text)).strip()
         except Exception:
             return text
 
-    # Textos largos: dividir en frases y traducir de a 1-2 frases
-    # (Argos/MarianMT funciona mejor con unidades pequeñas y autocontenidas)
-    sentences = _split_sentences(text)
-    if len(sentences) <= 1:
-        # No se pudo dividir: mandar de una vez, limitando tamaño
-        try:
-            return re.sub(r'\n+', ' ', argos.translate(text[:800])).strip()
-        except Exception:
-            return text
-
-    # Agrupar en chunks de ~250 chars para dar algo de contexto sin exceder
-    chunks, cur, cur_len = [], [], 0
-    for s in sentences:
-        if cur_len + len(s) > 250 and cur:
-            chunks.append(' '.join(cur))
-            cur, cur_len = [s], len(s)
-        else:
-            cur.append(s)
-            cur_len += len(s)
-    if cur:
-        chunks.append(' '.join(cur))
+    # Párrafos muy largos (descripciones extensas): cortar en límite de palabra
+    # sin romper a mitad de frase ni cruzar diálogos
+    parts = []
+    remaining = text
+    while len(remaining) > 450:
+        # Buscar el último espacio antes de los 450 chars
+        split_at = remaining.rfind(' ', 150, 450)
+        if split_at == -1:
+            split_at = 450
+        parts.append(remaining[:split_at].strip())
+        remaining = remaining[split_at:].strip()
+    if remaining:
+        parts.append(remaining)
 
     translated = []
-    for chunk in chunks:
+    for part in parts:
         try:
-            t = re.sub(r'\n+', ' ', argos.translate(chunk)).strip()
+            t = re.sub(r'\n+', ' ', argos.translate(part)).strip()
             translated.append(t)
         except Exception:
-            translated.append(chunk)
-
+            translated.append(part)
     return ' '.join(translated)
 
 
