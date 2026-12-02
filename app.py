@@ -50,16 +50,77 @@ def _get_argos():
     return None
 
 
+def _normalize_en(text):
+    """Limpia el texto inglés antes de enviarlo a Argos."""
+    # Unir guiones de salto de línea: "cami-\nno" → "camino"
+    text = re.sub(r'(\w)-\s*\n\s*(\w)', r'\1\2', text)
+    # Aplanar saltos de línea internos
+    text = re.sub(r'\n+', ' ', text)
+    # Normalizar comillas tipográficas
+    text = text.replace('“', '"').replace('”', '"')
+    text = text.replace('‘', "'").replace('’', "'")
+    # Normalizar rayas
+    text = text.replace('—', ' — ').replace('–', ' - ')
+    # Eliminar espacios múltiples
+    text = re.sub(r' {2,}', ' ', text)
+    return text.strip()
+
+
+def _split_sentences(text):
+    """Divide el texto en frases completas (heurística inglés)."""
+    # Cortar después de . ! ? seguido de espacio y mayúscula/comilla
+    parts = re.split(r'(?<=[.!?])\s+(?=[A-Z"\'«\d])', text)
+    return [p.strip() for p in parts if p.strip()]
+
+
 def _argos_translate(text):
+    """Traduce con Argos usando chunking por frases para mejor calidad."""
     argos = _get_argos()
     if not argos:
         return text
-    try:
-        t = argos.translate(text)
-        # Argos a veces introduce \n dentro de párrafos — los limpiamos
-        return re.sub(r'\n+', ' ', t).strip()
-    except Exception:
+
+    text = _normalize_en(text)
+    if not text:
         return text
+
+    # Textos cortos: traducir directo
+    if len(text) <= 150:
+        try:
+            return re.sub(r'\n+', ' ', argos.translate(text)).strip()
+        except Exception:
+            return text
+
+    # Textos largos: dividir en frases y traducir de a 1-2 frases
+    # (Argos/MarianMT funciona mejor con unidades pequeñas y autocontenidas)
+    sentences = _split_sentences(text)
+    if len(sentences) <= 1:
+        # No se pudo dividir: mandar de una vez, limitando tamaño
+        try:
+            return re.sub(r'\n+', ' ', argos.translate(text[:800])).strip()
+        except Exception:
+            return text
+
+    # Agrupar en chunks de ~250 chars para dar algo de contexto sin exceder
+    chunks, cur, cur_len = [], [], 0
+    for s in sentences:
+        if cur_len + len(s) > 250 and cur:
+            chunks.append(' '.join(cur))
+            cur, cur_len = [s], len(s)
+        else:
+            cur.append(s)
+            cur_len += len(s)
+    if cur:
+        chunks.append(' '.join(cur))
+
+    translated = []
+    for chunk in chunks:
+        try:
+            t = re.sub(r'\n+', ' ', argos.translate(chunk)).strip()
+            translated.append(t)
+        except Exception:
+            translated.append(chunk)
+
+    return ' '.join(translated)
 
 
 def translate_paragraph(text):
